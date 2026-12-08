@@ -2,6 +2,7 @@ mod builtins_code;
 mod builtins_text;
 mod diff;
 mod digest;
+mod encoding;
 mod install;
 mod metrics;
 mod output;

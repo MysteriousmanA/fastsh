@@ -15,7 +15,7 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 | `session` | Background servers, watchers, REPLs | `action` (`start\|read\|write\|kill`), `id?`, `cmd?`, `cwd?`, `input?`, `wait_for?` (regex / `port:<N>`) |
 
 - **Batch independent work in 1 call** (`run_batch` with top-level `cwd` + `cmds`); keep `8,800 B` cap.
-- **Prefer zero-spawn built-ins over `python -c`:** `rg --counts`, `rg -N -I`, `fd -H --no-ignore -t f`, `fd ... | xargs wc -l | grep -v ' total$' | sort -rn`, `outline`, `slice file:A-B`, `awk`, `jq`, `sed`, `diff`, `compact`.
+- **Prefer zero-spawn built-ins over `python -c`:** `rg --counts`, `rg -E cp932`, `rg -N -I`, `fd -H --no-ignore -t f`, `fd ... | xargs wc -l | grep -v ' total$' | sort -rn`, `outline`, `slice file:A-B`, `awk`, `jq`, `sed`, `iconv`, `diff`, `compact`.
 - **Two-step `fetch`:** `fetch <url>` for the `L...` structural map (1-hour cache + `ETag` `304`), then `--query`, `--section`, `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache).
 
 ---
@@ -27,7 +27,7 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 | `build.rs` + `assets/fastsh.ico` | Zero-crate Win32 `.res` icon embedding for `fastsh.exe` |
 | `src/main.rs` | Clap CLI + `rmcp` stdio MCP server (`run`, `run_batch`, `session`) |
 | `src/shell.rs` | `deno_task_shell` POSIX execution, Windows paths, `--root` fence, DAG `run_batch`, core built-ins |
-| `src/builtins_text.rs`, `src/builtins_code.rs`, `src/diff.rs` | `awk`, `xargs`, `jq`, `outline`, `slice`, Myers `diff`, `fold`, `compact`, etc. |
+| `src/builtins_text.rs`, `src/builtins_code.rs`, `src/diff.rs`, `src/encoding.rs` | `awk`, `xargs`, `jq`, `outline`, `slice`, Myers `diff`, `iconv` & `rg -E/--encoding` transcoding, `fold`, `compact`, etc. |
 | `src/runner_win.rs` | Isolated `CreateProcessW`, Job Objects, 150 ms orphan-pipe close, `NTFS`/`ReFS` check |
 | `src/workspace_cache.rs` | 64 MB LRU cache + overlapped `ReadDirectoryChangesW` watcher (`FASTSH_NO_CACHE=1` disables) |
 | `src/session.rs` | Background `SessionManager` + `fastsh doctor` |

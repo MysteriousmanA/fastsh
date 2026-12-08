@@ -33,6 +33,11 @@ use crate::builtins_text::{
     WhichCommand, XargsCommand,
 };
 use crate::diff::{self, DiffOp};
+use crate::encoding::{
+    fallback_encoding_from_env_map, file_needs_fallback, for_each_decoded_line,
+    for_each_decoded_slice_line, probe_needs_fallback, resolve_encoding_mode, to_grep_encoding,
+    EncodingMode, IconvCommand, PipeReaderAdapter, FALLBACK_PROBE_BYTES,
+};
 use crate::output;
 use crate::runner_win::{self, OwnedHandle};
 use crate::web;
@@ -614,6 +619,7 @@ pub fn is_builtin_name(name: &str) -> bool {
             | "fold"
             | "grep"
             | "head"
+            | "iconv"
             | "jq"
             | "ls"
             | "mkdir"
@@ -1077,6 +1083,7 @@ fn build_custom_commands(
     map.insert("compact".to_string(), Rc::new(CompactCommand { ctx: ctx.clone() }));
     map.insert("awk".to_string(), Rc::new(AwkCommand { ctx: ctx.clone() }));
     map.insert("jq".to_string(), Rc::new(JqCommand { ctx: ctx.clone() }));
+    map.insert("iconv".to_string(), Rc::new(IconvCommand { ctx: ctx.clone() }));
     map.insert("outline".to_string(), Rc::new(OutlineCommand { ctx: ctx.clone() }));
     map.insert("slice".to_string(), Rc::new(SliceCommand { ctx: ctx.clone() }));
     map.insert(
@@ -1639,7 +1646,7 @@ fn is_fast_builtin(name: &str) -> bool {
     matches!(
         name,
         "awk" | "basename" | "cat" | "compact" | "cut" | "diff" | "dirname" | "du" | "echo" | "fd"
-            | "fold" | "grep" | "head" | "jq" | "ls" | "nl" | "outline" | "printf" | "pwd"
+            | "fold" | "grep" | "head" | "iconv" | "jq" | "ls" | "nl" | "outline" | "printf" | "pwd"
             | "realpath" | "rg" | "sed" | "slice" | "sort" | "stat" | "tail" | "tr" | "true"
             | "false" | ":" | "uniq" | "wc"
     )
@@ -2351,13 +2358,14 @@ impl ShellCommand for SearchCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
+            let env = context.state.env_vars().clone();
             let mut stdout = context.stdout;
             let mut stderr = context.stderr;
             let has_stdin = stdin_is_connected(&context.stdin);
             let mut stdin = context.stdin;
 
             let code = tokio::task::spawn_blocking(move || {
-                match run_search_sync(is_rg, &args, &cwd, has_stdin, &mut stdin, &ctx) {
+                match run_search_sync(is_rg, &args, &cwd, has_stdin, &mut stdin, Some(&env), &ctx) {
                     Ok((code, out, err)) => {
                         if !out.is_empty() {
                             let _ = stdout.write_all(out.as_bytes());
@@ -2530,12 +2538,37 @@ fn search_exit_code(found: bool, quiet: bool, had_error: bool) -> i32 {
     }
 }
 
+fn build_searcher(
+    bin_det: BinaryDetection,
+    invert_match: bool,
+    before_ctx: usize,
+    after_ctx: usize,
+    max_count: Option<u64>,
+    grep_encoding: Option<grep_searcher::Encoding>,
+    bom_sniffing: bool,
+) -> grep_searcher::Searcher {
+    let mut b = SearcherBuilder::new();
+    b.binary_detection(bin_det)
+        .line_terminator(grep_matcher::LineTerminator::crlf())
+        .line_number(true)
+        .invert_match(invert_match)
+        .before_context(before_ctx)
+        .after_context(after_ctx)
+        .max_matches(max_count)
+        .bom_sniffing(bom_sniffing);
+    if grep_encoding.is_some() {
+        b.encoding(grep_encoding);
+    }
+    b.build()
+}
+
 fn run_search_sync(
     is_rg: bool,
     args: &[String],
     cwd: &Path,
     has_stdin: bool,
     stdin: &mut ShellPipeReader,
+    env: Option<&HashMap<OsString, OsString>>,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
     let stats = &ctx.stats;
@@ -2553,6 +2586,7 @@ fn run_search_sync(
     let mut quiet = false;
     let mut only_matching = false;
     let mut text_mode = false;
+    let mut encoding_mode = EncodingMode::Auto;
     let mut hidden = !is_rg;
     let mut no_ignore = !is_rg;
     let mut force_heading: Option<bool> = None;
@@ -2645,6 +2679,18 @@ fn run_search_sync(
                     let p = args.get(i).ok_or((2, format!("{cmd_name}: --regexp requires a pattern")))?;
                     patterns.push(p.clone());
                 }
+                "--encoding" => {
+                    i += 1;
+                    let enc_name = args
+                        .get(i)
+                        .ok_or((2, format!("{cmd_name}: --encoding requires an encoding name")))?;
+                    encoding_mode =
+                        resolve_encoding_mode(enc_name).map_err(|e| (2, format!("{cmd_name}: {e}")))?;
+                }
+                s if s.starts_with("--encoding=") => {
+                    encoding_mode =
+                        resolve_encoding_mode(&s[11..]).map_err(|e| (2, format!("{cmd_name}: {e}")))?;
+                }
                 s if s.starts_with("--glob=") => push_glob(&mut globs, &s[7..])?,
                 s if s.starts_with("--type=") => types.push(s[7..].to_ascii_lowercase()),
                 s if s.starts_with("--max-count=") => {
@@ -2684,7 +2730,15 @@ fn run_search_sync(
                     '.' => hidden = true,
                     'u' => no_ignore = true,
                     'a' => text_mode = true,
-                    'r' | 'R' | 'E' => {}
+                    'r' | 'R' => {}
+                    'E' => {
+                        if is_rg {
+                            let val = take_short_val(&chars, j, args, &mut i, cmd_name, "-E")?;
+                            encoding_mode = resolve_encoding_mode(&val)
+                                .map_err(|e| (2, format!("{cmd_name}: {e}")))?;
+                            break;
+                        }
+                    }
                     'g' => {
                         let val = take_short_val(&chars, j, args, &mut i, cmd_name, "-g")?;
                         push_glob(&mut globs, &val)?;
@@ -2774,6 +2828,12 @@ fn run_search_sync(
             .collect::<Result<Vec<_>, _>>()?
     };
 
+    let fallback_enc = if encoding_mode == EncodingMode::Auto {
+        fallback_encoding_from_env_map(env)
+    } else {
+        None
+    };
+
     if per_pattern_counts {
         return run_rg_counts(
             cwd,
@@ -2786,6 +2846,8 @@ fn run_search_sync(
             hidden,
             no_ignore,
             text_mode,
+            encoding_mode,
+            fallback_enc,
             max_depth,
             &globs,
             &types,
@@ -2811,6 +2873,12 @@ fn run_search_sync(
         .build_many(&patterns)
         .map_err(|e| (2, format!("{cmd_name}: invalid pattern: {e}")))?;
 
+    let explicit_grep_enc = match encoding_mode {
+        EncodingMode::Explicit(enc) => to_grep_encoding(enc),
+        EncodingMode::Auto | EncodingMode::None => None,
+    };
+    let bom_sniffing = encoding_mode.bom_sniffing();
+
     // Piped stdin search when no path arguments are given and stdin is connected
     if path_args.is_empty() && has_stdin {
         let mut buf = Vec::new();
@@ -2824,10 +2892,29 @@ fn run_search_sync(
         } else {
             BinaryDetection::convert(b'\x00')
         };
-        let mut searcher = SearcherBuilder::new()
-            .binary_detection(bin_det).line_terminator(grep_matcher::LineTerminator::crlf())
-            .line_number(true).invert_match(invert_match).before_context(before_ctx)
-            .after_context(after_ctx).max_matches(max_count).build();
+        let use_fb = encoding_mode == EncodingMode::Auto
+            && fallback_enc.is_some_and(|fb| {
+                probe_needs_fallback(
+                    &buf[..buf.len().min(FALLBACK_PROBE_BYTES)],
+                    buf.len() <= FALLBACK_PROBE_BYTES,
+                    fb,
+                    text_mode,
+                )
+            });
+        let searcher_enc = if use_fb {
+            fallback_enc.and_then(to_grep_encoding)
+        } else {
+            explicit_grep_enc
+        };
+        let mut searcher = build_searcher(
+            bin_det,
+            invert_match,
+            before_ctx,
+            after_ctx,
+            max_count,
+            searcher_enc,
+            if use_fb { false } else { bom_sniffing },
+        );
         let (match_count, mut out, binary_offset) = search_slice_matches(
             &mut searcher,
             &matcher,
@@ -2882,6 +2969,8 @@ fn run_search_sync(
                 show_prefix,
                 line_nums,
                 text_mode,
+                encoding_mode,
+                fallback_enc,
                 before_ctx,
                 after_ctx,
                 max_count,
@@ -2977,27 +3066,40 @@ fn run_search_sync(
         } else {
             BinaryDetection::quit(b'\x00')
         };
-        let mut walk_searcher = SearcherBuilder::new()
-            .binary_detection(walk_bin_det)
-            .line_terminator(grep_matcher::LineTerminator::crlf())
-            .line_number(true)
-            .invert_match(invert_match)
-            .before_context(before_ctx)
-            .after_context(after_ctx)
-            .max_matches(max_count)
-            .build();
+        let mut walk_searcher = build_searcher(
+            walk_bin_det.clone(),
+            invert_match,
+            before_ctx,
+            after_ctx,
+            max_count,
+            explicit_grep_enc.clone(),
+            bom_sniffing,
+        );
         let mut explicit_searcher = if !text_mode && !explicit_files.is_empty() {
-            Some(
-                SearcherBuilder::new()
-                    .binary_detection(BinaryDetection::convert(b'\x00'))
-                    .line_terminator(grep_matcher::LineTerminator::crlf())
-                    .line_number(true)
-                    .invert_match(invert_match)
-                    .before_context(before_ctx)
-                    .after_context(after_ctx)
-                    .max_matches(max_count)
-                    .build(),
-            )
+            Some(build_searcher(
+                BinaryDetection::convert(b'\x00'),
+                invert_match,
+                before_ctx,
+                after_ctx,
+                max_count,
+                explicit_grep_enc.clone(),
+                bom_sniffing,
+            ))
+        } else {
+            None
+        };
+        let mut fallback_walk_searcher = if encoding_mode == EncodingMode::Auto {
+            fallback_enc.and_then(to_grep_encoding).map(|ge| {
+                build_searcher(
+                    walk_bin_det,
+                    invert_match,
+                    before_ctx,
+                    after_ctx,
+                    max_count,
+                    Some(ge),
+                    false,
+                )
+            })
         } else {
             None
         };
@@ -3087,7 +3189,21 @@ fn run_search_sync(
                 &mut walk_searcher
             };
             let search_res = if let Some((sz, mt, arc_bytes)) = small_meta {
-                let res = active_searcher.search_slice(&matcher, &arc_bytes, &mut sink);
+                let use_fb = encoding_mode == EncodingMode::Auto
+                    && fallback_enc.is_some_and(|fb| {
+                        probe_needs_fallback(
+                            &arc_bytes[..arc_bytes.len().min(FALLBACK_PROBE_BYTES)],
+                            arc_bytes.len() <= FALLBACK_PROBE_BYTES,
+                            fb,
+                            text_mode,
+                        )
+                    });
+                let s = if use_fb {
+                    fallback_walk_searcher.as_mut().unwrap_or(active_searcher)
+                } else {
+                    active_searcher
+                };
+                let res = s.search_slice(&matcher, &arc_bytes, &mut sink);
                 if flush.local_bytes_total < 8 * 1024 * 1024
                     && memchr::memchr(0, &arc_bytes[..arc_bytes.len().min(8192)]).is_none()
                 {
@@ -3096,7 +3212,14 @@ fn run_search_sync(
                 }
                 res
             } else {
-                active_searcher.search_path(&matcher, path, &mut sink)
+                let use_fb = encoding_mode == EncodingMode::Auto
+                    && fallback_enc.is_some_and(|fb| file_needs_fallback(path, fb, text_mode));
+                let s = if use_fb {
+                    fallback_walk_searcher.as_mut().unwrap_or(active_searcher)
+                } else {
+                    active_searcher
+                };
+                s.search_path(&matcher, path, &mut sink)
             };
             let count = sink.count;
             let binary_offset = sink.binary_offset;
@@ -3240,6 +3363,8 @@ fn search_cached_tree(
     show_prefix: bool,
     line_nums: bool,
     text_mode: bool,
+    encoding_mode: EncodingMode,
+    fallback_enc: Option<&'static encoding_rs::Encoding>,
     before_ctx: usize,
     after_ctx: usize,
     max_count: Option<u64>,
@@ -3253,12 +3378,18 @@ fn search_cached_tree(
     let found_any = AtomicBool::new(false);
     let shard_results = std::sync::Mutex::new(Vec::<(String, String)>::new());
     let errors = Mutex::new(Vec::<String>::new());
+    let explicit_grep_enc = match encoding_mode {
+        EncodingMode::Explicit(enc) => to_grep_encoding(enc),
+        EncodingMode::Auto | EncodingMode::None => None,
+    };
+    let bom_sniffing = encoding_mode.bom_sniffing();
 
     std::thread::scope(|s| {
         for chunk in entries.chunks(chunk_sz) {
             let found_any_ref = &found_any;
             let shard_results_ref = &shard_results;
             let errors = &errors;
+            let explicit_grep_enc_worker = explicit_grep_enc.clone();
             s.spawn(move || {
                 let mut local = Vec::new();
                 let bin_det = if text_mode {
@@ -3266,15 +3397,22 @@ fn search_cached_tree(
                 } else {
                     BinaryDetection::quit(b'\x00')
                 };
-                let mut searcher = SearcherBuilder::new()
-                    .binary_detection(bin_det)
-                    .line_terminator(grep_matcher::LineTerminator::crlf())
-                    .line_number(true)
-                    .invert_match(invert_match)
-                    .before_context(before_ctx)
-                    .after_context(after_ctx)
-                    .max_matches(max_count)
-                    .build();
+                let mut searcher = build_searcher(
+                    bin_det.clone(),
+                    invert_match,
+                    before_ctx,
+                    after_ctx,
+                    max_count,
+                    explicit_grep_enc_worker,
+                    bom_sniffing,
+                );
+                let mut fallback_searcher = if encoding_mode == EncodingMode::Auto {
+                    fallback_enc.and_then(to_grep_encoding).map(|ge| {
+                        build_searcher(bin_det, invert_match, before_ctx, after_ctx, max_count, Some(ge), false)
+                    })
+                } else {
+                    None
+                };
                 for e in chunk {
                     if quiet && found_any_ref.load(Ordering::Relaxed) {
                         break;
@@ -3302,11 +3440,27 @@ fn search_cached_tree(
                         found_any: Some(found_any_ref),
                         binary_offset: None,
                     };
-                    let result = match cached_search_bytes(&e.abs_path, text_mode) {
-                        Ok(Some(bytes)) => searcher.search_slice(matcher, &bytes, &mut sink),
-                        Ok(None) => searcher.search_path(matcher, &e.abs_path, &mut sink),
-                        Err(err) => Err(err),
-                    };
+                    let result = cached_search_bytes(&e.abs_path, text_mode).and_then(|bytes| {
+                        let use_fallback = encoding_mode == EncodingMode::Auto
+                            && fallback_enc.is_some_and(|fb| match bytes.as_deref() {
+                                Some(bytes) => probe_needs_fallback(
+                                    &bytes[..bytes.len().min(FALLBACK_PROBE_BYTES)],
+                                    bytes.len() <= FALLBACK_PROBE_BYTES,
+                                    fb,
+                                    text_mode,
+                                ),
+                                None => file_needs_fallback(&e.abs_path, fb, text_mode),
+                            });
+                        let active = if use_fallback {
+                            fallback_searcher.as_mut().unwrap_or(&mut searcher)
+                        } else {
+                            &mut searcher
+                        };
+                        match bytes {
+                            Some(bytes) => active.search_slice(matcher, &bytes, &mut sink),
+                            None => active.search_path(matcher, &e.abs_path, &mut sink),
+                        }
+                    });
                     if let Err(err) = result {
                         if is_rg {
                             if let Ok(mut errors) = errors.lock() {
@@ -3358,21 +3512,6 @@ fn search_cached_tree(
     Ok((code, out, err_out))
 }
 
-fn count_rg_stream(file: File, text_mode: bool, mut count_line: impl FnMut(&[u8])) -> io::Result<()> {
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut line = Vec::new();
-    let mut first = true;
-    while reader.read_until(b'\n', &mut line)? != 0 {
-        if first && !text_mode && memchr::memchr(0, &line[..line.len().min(8192)]).is_some() {
-            break;
-        }
-        first = false;
-        count_line(&line);
-        line.clear();
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_rg_counts(
     cwd: &Path,
@@ -3385,6 +3524,8 @@ fn run_rg_counts(
     hidden: bool,
     no_ignore: bool,
     text_mode: bool,
+    encoding_mode: EncodingMode,
+    fallback_enc: Option<&'static encoding_rs::Encoding>,
     max_depth: Option<usize>,
     globs: &[(bool, Pattern)],
     types: &[String],
@@ -3475,14 +3616,15 @@ fn run_rg_counts(
     };
     let errors = Mutex::new(Vec::new());
     if roots.is_empty() && has_stdin {
-        let mut buf = Vec::new();
-        stdin.clone().pipe_to(&mut buf).map_err(|e| (2, format!("rg: {e}")))?;
         let mut seen = vec![false; patterns.len()];
-        for line in buf.split(|&b| b == b'\n') {
-            if !line.is_empty() {
-                count_line(line, &mut counts, &mut seen);
-            }
-        }
+        for_each_decoded_line(
+            PipeReaderAdapter(stdin.clone()),
+            encoding_mode,
+            fallback_enc,
+            text_mode,
+            |line| count_line(line, &mut counts, &mut seen),
+        )
+        .map_err(|e| (2, format!("rg: {e}")))?;
     } else if let Some(tree) = tree {
         let entries = &tree.entries;
         if !entries.is_empty() {
@@ -3503,25 +3645,19 @@ fn run_rg_counts(
                             if !e.is_file || !matches_type_and_glob(&e.abs_path, &e.rel_path, types, globs) {
                                 continue;
                             }
-                            let result = match cached_search_bytes(&e.abs_path, text_mode) {
-                                Ok(Some(bytes)) => {
-                                    if !text_mode && memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_some() {
-                                        continue;
-                                    }
-                                    for line in bytes.split(|&b| b == b'\n') {
-                                        if !line.is_empty() {
-                                            count_line_ref(line, &mut local, &mut seen);
-                                        }
-                                    }
+                            let mut count_file_line = |line: &[u8]| count_line_ref(line, &mut local, &mut seen);
+                            let result = cached_search_bytes(&e.abs_path, text_mode).and_then(|bytes| {
+                                if let Some(bytes) = bytes {
+                                    for_each_decoded_slice_line(
+                                        &bytes, encoding_mode, fallback_enc, text_mode, &mut count_file_line,
+                                    );
                                     Ok(())
+                                } else {
+                                    for_each_decoded_line(
+                                        File::open(&e.abs_path)?, encoding_mode, fallback_enc, text_mode, count_file_line,
+                                    )
                                 }
-                                Ok(None) => File::open(&e.abs_path).and_then(|file| {
-                                    count_rg_stream(file, text_mode, |line| {
-                                        count_line_ref(line, &mut local, &mut seen)
-                                    })
-                                }),
-                                Err(err) => Err(err),
-                            };
+                            });
                             if let Err(err) = result {
                                 if let Ok(mut errors) = errors.lock() {
                                     let display = format_path_display(cwd, &e.abs_path);
@@ -3673,26 +3809,22 @@ fn run_rg_counts(
                 let result = (|| -> io::Result<()> {
                     let mut file = File::open(p)?;
                     let (sz, mt) = workspace_cache::metadata_sig(&file.metadata()?);
+                    let mut count_file_line = |line: &[u8]| count_slice_fn(line, &mut flush.local, &mut seen);
                     if sz <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64 {
                         let mut bytes = Vec::with_capacity(sz as usize);
                         file.read_to_end(&mut bytes)?;
+                        for_each_decoded_slice_line(
+                            &bytes, encoding_mode, fallback_enc, text_mode, &mut count_file_line,
+                        );
                         let is_bin = memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_some();
-                        if !text_mode && is_bin {
-                            return Ok(());
-                        }
-                        for line in bytes.split(|&b| b == b'\n') {
-                            count_slice_fn(line, &mut flush.local, &mut seen);
-                        }
                         if record_tree && !is_bin && flush.local_bytes_total < 8 * 1024 * 1024 {
                             flush.local_bytes_total += bytes.len();
                             flush.local_bytes.push((p.to_path_buf(), sz, mt, Arc::new(bytes)));
                         }
+                        Ok(())
                     } else {
-                        count_rg_stream(file, text_mode, |line| {
-                            count_slice_fn(line, &mut flush.local, &mut seen)
-                        })?;
+                        for_each_decoded_line(file, encoding_mode, fallback_enc, text_mode, count_file_line)
                     }
-                    Ok(())
                 })();
                 if let Err(err) = result {
                     if let Ok(mut errors) = errors.lock() {
@@ -7401,7 +7533,7 @@ pub(crate) fn dispatch_subcommand(
         "rg" | "grep" => {
             let is_rg = lower == "rg";
             let (c, o, e) = run_with_captured_pipes(|mut stdin, _stdout, _stderr| {
-                match run_search_sync(is_rg, args, cwd, false, &mut stdin, ctx) {
+                match run_search_sync(is_rg, args, cwd, false, &mut stdin, Some(env), ctx) {
                     Ok((code, out, err)) => {
                         if !out.is_empty() {
                             let _ = _stdout.write_all(out.as_bytes());
@@ -7505,6 +7637,12 @@ pub(crate) fn dispatch_subcommand(
         "jq" => {
             let (c, o, e) = run_with_captured_pipes(|stdin, stdout, stderr| {
                 crate::builtins_code::run_jq_sync(args, cwd, ctx, stdin, stdout, stderr)
+            });
+            return (c, o, e, false);
+        }
+        "iconv" => {
+            let (c, o, e) = run_with_captured_pipes(|stdin, stdout, stderr| {
+                crate::encoding::run_iconv_sync(args, cwd, ctx, stdin, stdout, stderr)
             });
             return (c, o, e, false);
         }
@@ -8078,6 +8216,22 @@ mod tests {
         assert_eq!(counts.stdout, "needle\t1\n");
         assert!(counts.stderr.contains("missing.txt"));
 
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in "needle\n".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(base.join("encoded.txt"), utf16).unwrap();
+        for (cmd, stdout) in [
+            ("rg needle missing.txt encoded.txt", "encoded.txt:1:needle\n"),
+            ("rg --counts -F needle missing.txt encoded.txt", "needle\t1\n"),
+        ] {
+            let result = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(result.exit_code, 2, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout, stdout, "{cmd}");
+            assert!(result.stderr.contains("missing.txt"), "{cmd}: {}", result.stderr);
+        }
+
+        fs::remove_file(base.join("encoded.txt")).unwrap();
         fs::remove_file(base.join("match.txt")).unwrap();
         fs::remove_dir(&base).unwrap();
     }
@@ -8109,7 +8263,7 @@ mod tests {
         for quiet in [false, true] {
             let (code, stdout, stderr) = search_cached_tree(
                 true, &entries, &base, &matcher, &[], &[], false, false, quiet, false, false,
-                true, true, false, 0, 0, None,
+                true, true, false, EncodingMode::Auto, None, 0, 0, None,
             )
             .unwrap();
             assert_eq!(code, 2, "quiet={quiet}: {stderr}");
@@ -8782,6 +8936,192 @@ mod tests {
         assert_eq!(fd_res.exit_code, 0, "stderr: {}", fd_res.stderr);
         assert!(fd_res.stdout.contains("lib.rs"), "{}", fd_res.stdout);
         assert!(!fd_res.stdout.contains("node_modules"), "{}", fd_res.stdout);
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rg_encoding_flag_and_iconv_builtin_handle_cp932_and_gbk() {
+        let base = std::env::temp_dir().join(format!("fastsh_encoding_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let jp_text = "こんにちは世界\n確定申告テスト\n行3\n";
+        let (sjis_cow, _, _) = encoding_rs::SHIFT_JIS.encode(jp_text);
+        let sjis_path = base.join("jp_sjis.csv");
+        fs::write(&sjis_path, sjis_cow.as_ref()).unwrap();
+
+        let zh_text = "中文编码测试\n关键词命中\n";
+        let (gbk_cow, _, _) = encoding_rs::GBK.encode(zh_text);
+        let gbk_path = base.join("zh_gbk.txt");
+        fs::write(&gbk_path, gbk_cow.as_ref()).unwrap();
+
+        let utf8_path = base.join("utf8.txt");
+        fs::write(&utf8_path, "alpha\nbeta\nfoo123bar\n").unwrap();
+
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        // 1. rg -E cp932 on explicit file, cold directory walk, warm cache walk, and --counts
+        let r_file = run_command("rg -E cp932 '確定申告' jp_sjis.csv", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_file.exit_code, 0, "stderr: {}", r_file.stderr);
+        assert!(r_file.stdout.contains("確定申告テスト"), "stdout: {}", r_file.stdout);
+
+        let r_walk = run_command("rg --encoding=shift_jis '確定申告' .", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_walk.exit_code, 0, "stderr: {}", r_walk.stderr);
+        assert!(r_walk.stdout.contains("jp_sjis.csv"), "stdout: {}", r_walk.stdout);
+
+        let r_warm = run_command("rg -E sjis '確定申告' .", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_warm.exit_code, 0, "stderr: {}", r_warm.stderr);
+        assert!(r_warm.stdout.contains("確定申告テスト"), "stdout: {}", r_warm.stdout);
+
+        let r_gbk = run_command("rg -E gbk '关键词命中' .", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_gbk.exit_code, 0, "stderr: {}", r_gbk.stderr);
+        assert!(r_gbk.stdout.contains("zh_gbk.txt"), "stdout: {}", r_gbk.stdout);
+
+        let r_counts = run_command("rg --counts -E cp932 -F -e '確定申告' .", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_counts.exit_code, 0, "stderr: {}", r_counts.stderr);
+        assert_eq!(r_counts.stdout, "確定申告\t1\n");
+
+        // 2. grep -E keeps extended regex semantics (must not treat pattern as encoding)
+        let r_grep = run_command("grep -E 'foo[0-9]+bar' utf8.txt", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_grep.exit_code, 0, "stderr: {}", r_grep.stderr);
+        assert!(r_grep.stdout.contains("foo123bar"), "stdout: {}", r_grep.stdout);
+
+        // 3. iconv built-in: CP932 -> UTF-8 stdout, pipe into rg, UTF-8 -> CP932 -o, and --root guard
+        let r_iconv = run_command("iconv -f cp932 -t utf-8 jp_sjis.csv | rg '確定申告'", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_iconv.exit_code, 0, "stderr: {}", r_iconv.stderr);
+        assert!(r_iconv.stdout.contains("確定申告テスト"), "stdout: {}", r_iconv.stdout);
+
+        let r_roundtrip = run_command(
+            "iconv -f cp932 -t utf-8 jp_sjis.csv | iconv -f utf-8 -t cp932 -o out_sjis.csv",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_roundtrip.exit_code, 0, "stderr: {}", r_roundtrip.stderr);
+        assert_eq!(fs::read(base.join("out_sjis.csv")).unwrap(), sjis_cow.as_ref());
+
+        let r_blocked = run_command_with_root(
+            "iconv -f cp932 -t utf-8 jp_sjis.csv -o ../escaped.txt",
+            Some(&cwd_str),
+            None,
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r_blocked.exit_code, 0);
+        assert!(r_blocked.stderr.contains("blocked by --root"), "stderr: {}", r_blocked.stderr);
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rg_inline_fallback_encoding_env_and_utf16_bom_counts() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_inline_enc_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let (sjis_cow, _, _) = encoding_rs::SHIFT_JIS.encode("確定申告ライン\n");
+        fs::write(base.join("jp_sjis.csv"), sjis_cow.as_ref()).unwrap();
+        fs::write(base.join("utf8.txt"), "utf8_needle\n").unwrap();
+
+        let mut u16_bom = vec![0xFF, 0xFE];
+        for unit in "テストUTF16行\n".encode_utf16() {
+            u16_bom.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(base.join("u16le.txt"), &u16_bom).unwrap();
+
+        // > 512 KiB binary file with NUL bytes must be skipped without full-file decode under fallback
+        let mut big_bin = vec![0x89u8, 0x50, 0x4E, 0x47, 0x00, 0x0A];
+        big_bin.resize(600 * 1024, 0xFF);
+        big_bin.extend_from_slice(sjis_cow.as_ref());
+        fs::write(base.join("big_bin.dat"), &big_bin).unwrap();
+
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        // Inline FASTSH_FALLBACK_ENCODING works across walk, UTF-8 preservation, and large binary skip
+        let r_inline = run_command(
+            "FASTSH_FALLBACK_ENCODING=cp932 rg '確定申告' .",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_inline.exit_code, 0, "stderr: {}", r_inline.stderr);
+        assert!(r_inline.stdout.contains("jp_sjis.csv"), "stdout: {}", r_inline.stdout);
+        assert!(!r_inline.stdout.contains("big_bin.dat"), "stdout: {}", r_inline.stdout);
+
+        let r_utf8 = run_command(
+            "FASTSH_FALLBACK_ENCODING=cp932 rg 'utf8_needle' .",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_utf8.exit_code, 0, "stderr: {}", r_utf8.stderr);
+        assert!(r_utf8.stdout.contains("utf8.txt"), "stdout: {}", r_utf8.stdout);
+
+        // UTF-16LE BOM works automatically in standard search, --counts, and fallback --counts
+        let r_u16 = run_command("rg 'テストUTF16行' .", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_u16.exit_code, 0, "stderr: {}", r_u16.stderr);
+        assert!(r_u16.stdout.contains("u16le.txt"), "stdout: {}", r_u16.stdout);
+
+        let r_counts_auto = run_command("rg --counts -F -e 'テストUTF16行' .", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_counts_auto.stdout, "テストUTF16行\t1\n");
+
+        let r_counts_fb = run_command(
+            "FASTSH_FALLBACK_ENCODING=utf-16le rg --counts -F -e 'テストUTF16行' .",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_counts_fb.stdout, "テストUTF16行\t1\n");
+
+        // `-E none` disables BOM sniffing
+        let r_none = run_command("rg -E none 'テストUTF16行' u16le.txt", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_none.exit_code, 1);
+
+        // In-place `iconv -o` succeeds on Windows and invalidates workspace cache
+        let r_inplace = run_command(
+            "iconv -f cp932 -t utf-8 jp_sjis.csv -o jp_sjis.csv",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_inplace.exit_code, 0, "stderr: {}", r_inplace.stderr);
+        let r_after = run_command("rg '確定申告' jp_sjis.csv", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_after.exit_code, 0, "stderr: {}", r_after.stderr);
+        assert!(r_after.stdout.contains("確定申告ライン"), "stdout: {}", r_after.stdout);
 
         workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
