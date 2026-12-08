@@ -2612,6 +2612,10 @@ fn run_search_sync(
             match arg.as_str() {
                 "--ignore-case" => ignore_case = true,
                 "--smart-case" => smart_case = true,
+                "--case-sensitive" => {
+                    ignore_case = false;
+                    smart_case = false;
+                }
                 "--fixed-strings" => fixed_strings = true,
                 "--word-regexp" => word_regexp = true,
                 "--invert-match" => invert_match = true,
@@ -2635,7 +2639,7 @@ fn run_search_sync(
                 }
                 "--text" => text_mode = true,
                 "--recursive" | "--extended-regexp" | "--no-heading" | "--heading" | "--column"
-                | "--stats" | "--color" | "--case-sensitive" => {}
+                | "--stats" | "--color" => {}
                 s if s.starts_with("--color=") || s.starts_with("--sort=") => {}
                 "--glob" => {
                     i += 1;
@@ -8217,6 +8221,21 @@ mod tests {
 
         workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rg_case_sensitive_flag_respects_ignore_case_order() {
+        for flag in ["--case-sensitive", "-s"] {
+            let cmd = format!("echo Needle | rg -i {flag} '^needle$'");
+            let result = run_command(&cmd, None, None).await.unwrap();
+            assert_eq!(result.exit_code, 1, "{cmd}: {}", result.stderr);
+            assert!(result.stdout.is_empty(), "{cmd}: {}", result.stdout);
+
+            let cmd = format!("echo Needle | rg {flag} -i '^needle$'");
+            let result = run_command(&cmd, None, None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout.trim_end(), "Needle", "{cmd}");
+        }
     }
 
     #[tokio::test]
