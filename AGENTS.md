@@ -15,7 +15,7 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 | `session` | Background servers, watchers, REPLs | `action` (`start\|read\|write\|kill`), `id?`, `cmd?`, `cwd?`, `input?`, `wait_for?` (regex / `port:<N>`) |
 
 - **Batch independent work in 1 call** (`run_batch` with top-level `cwd` + `cmds`); keep `8,800 B` cap.
-- **Prefer zero-spawn built-ins over `python -c`:** `rg --counts`, `rg -E cp932`, `rg -N -I`, `fd -H --no-ignore -t f`, `fd ... | xargs wc -l | grep -v ' total$' | sort -rn`, `outline`, `slice file:A-B`, `awk`, `jq`, `sed`, `iconv`, `diff`, `compact`.
+- **Prefer zero-spawn built-ins over `python -c`:** `rg --counts`, `rg -E cp932`, `rg -N -I`, `fd -H --no-ignore -t f`, `fd ... | xargs wc -l | grep -v ' total$' | sort -rn`, `outline --match 'fn run_' src`, `slice file:A-B`, `awk`, `jq`, `sed`, `iconv`, `diff`, `compact`.
 - **Two-step `fetch`:** `fetch <url>` for the `L...` structural map (1-hour cache + `ETag` `304`), then `--query`, `--section`, `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache).
 - **Fallback & opt-out:** If `fastsh` returns `shell parse error` or `unsupported flag` (or if arithmetic `$(( ))` produces empty stdout — check `stderr`), fall back immediately to the native shell, or bypass built-ins via `FASTSH_NO_BUILTIN=awk,jq` (or `1` / `*`).
 

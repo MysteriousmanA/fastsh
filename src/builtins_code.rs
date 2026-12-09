@@ -1685,6 +1685,7 @@ pub(crate) fn looks_like_code_symbol(line: &str) -> bool {
 
 const OUTLINE_SPECS: &[FlagSpec] = &[
     FlagSpec::usize_range("max_lines", Some('n'), Some("max-lines"), 0, usize::MAX),
+    FlagSpec::str("match", None, Some("match")),
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
@@ -1703,13 +1704,20 @@ pub(crate) fn run_outline_sync(
             PosixArgParser::format_usage(
                 "outline",
                 "[OPTIONS] [PATH...]",
-                "Print structural code outlines for source files or directories.",
+                "Print structural code outlines for source files or directories. With --match REGEX, only matching declaration lines count toward --max-lines.",
                 OUTLINE_SPECS,
             ),
             String::new(),
         );
     }
     let max_lines: usize = parsed.last_usize("max_lines").unwrap_or(200);
+    let matcher = match parsed.last_str("match") {
+        Some(pattern) => match RegexMatcherBuilder::new().build(pattern) {
+            Ok(m) => Some(m),
+            Err(e) => return (1, String::new(), format!("outline: invalid --match regex: {e}\n")),
+        },
+        None => None,
+    };
     let mut targets = parsed.into_positionals();
     if targets.is_empty() {
         targets.push(".".to_string());
@@ -1809,6 +1817,9 @@ pub(crate) fn run_outline_sync(
             }
             if is_outline_line(&ext, line) {
                 let sig = line.trim_end().trim_end_matches('{').trim_end();
+                if matcher.as_ref().is_some_and(|m| !m.is_match(sig.as_bytes()).unwrap_or(false)) {
+                    continue;
+                }
                 let _ = writeln!(out, "{disp}:{}: {sig}", idx + 1);
                 emitted += 1;
                 if max_lines > 0 && emitted >= max_lines {
@@ -2066,6 +2077,49 @@ mod tests {
         assert!(!is_outline_line("rs", "pub(crate) use foo::bar;"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn outline_match_filters_declarations_before_the_line_limit() {
+        let base = std::env::temp_dir().join(format!("fastsh_outline_match_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let file = "path_only.rs";
+        let mut source: String = (0..200).map(|i| format!("fn filler_{i}() {{}}\n")).collect();
+        source.push_str("pub fn pick_one() {\n    body_only();\n}\npub fn pick_two() {}\n");
+        fs::write(base.join(file), source).unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(crate::shell::ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        let run = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(|&s| s.to_owned()).collect();
+            run_outline_sync(&args, &base, &ctx)
+        };
+
+        let (code, out, err) = run(&[file]);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("filler_199") && out.contains("truncated at 200"));
+        assert!(!out.contains("pick_one"));
+
+        let pattern = r"^pub fn pick_(one|two)\(\)";
+        let (code, out, err) = run(&["--match", pattern, "-n", "1", file]);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out.lines().next(), Some("path_only.rs:201: pub fn pick_one()"));
+        assert!(out.contains("truncated at 1") && !out.contains("pick_two"));
+
+        let (code, out, err) = run(&["-n", "0", "--match", pattern, file]);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, "path_only.rs:201: pub fn pick_one()\npath_only.rs:204: pub fn pick_two() {}\n");
+        assert_eq!(run(&["--match", "path_only|body_only", file]), (0, String::new(), String::new()));
+
+        let (code, out, err) = run(&["--match", "[", "missing.rs"]);
+        assert_eq!(code, 1);
+        assert!(out.is_empty() && err.contains("regex") && !err.contains("missing.rs"), "{err}");
+
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
